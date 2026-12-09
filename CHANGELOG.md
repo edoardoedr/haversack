@@ -2,6 +2,35 @@
 
 ## [Unreleased]
 
+- **`haversack serve --uds PATH`: the server on a Unix socket.** The same API with no port to
+  expose; `haversack remote --server unix:PATH` (and `RemoteClient`) reach it. The socket is
+  this user's only from before it listens - haversack binds it itself, because uvicorn's own
+  bind makes it world-accessible - and the token is still required, a generated one found by
+  the client through a file keyed by the socket's path. The first step of the local
+  transport: a client that attaches to a running server or starts its own comes later.
+
+- **Any zip catalog can publish per-fold training checkpoints.** The install that reads only each
+  fold's network weights out of its release zip, without running its pickle, was LNQ's own; it is
+  `ZipManifestEcosystem`'s now, chosen by a manifest entry that names `folds`, so a catalog that
+  publishes that way is a name, a bucket and a manifest. LNQ installs and runs exactly as before.
+
+- **`haversack segment --folds` and `--events`.** `--folds all` (or `0,1,2`) picks the folds to
+  ensemble from the command line (Steve Pieper, #5). Without it, a run takes the ensemble its
+  catalog states (the `lnq:*` tasks), else fold 0, as before; `all` is for the command line and the
+  Python API, and a server job still names its folds. `--events` writes the run to stdout as the
+  server's own job-status records, framed as `/v1/jobs/{id}/events` frames them: one format and one
+  parser (`haversack.jobstatus.read`) whether a program - a 3D Slicer module, say - runs the
+  command line or talks to a server. It replaces #5's `--json-progress`, never released, which
+  described the same facts in a format of its own. Stdout holds only the records - fd 1 itself
+  is stderr for the run, so an engine's print or a C library's write cannot land inside one; a
+  run ends `done`, `failed` (with the server's `<type>: <message>` and where it stopped) or
+  `cancelled` (Ctrl-C or SIGTERM, and the process still dies of the signal); a reader that
+  closes stdout stops the records, not the run. `jobstatus.read` is a full server-sent-events
+  parser (only `status` events, multi-line data, every line ending).
+- `haversack segment --format` with a model folder as `--task` named its outputs with the
+  whole path; they take the folder's name now.
+- FastSurfer's and SynthStrip's diagnostic lines go to stderr, with the other human output.
+
 ## [0.16.0] - 2026-10-22
 
 The release that ends the 0.16.0 candidates, every sibling pinned to a tag: **labelfield

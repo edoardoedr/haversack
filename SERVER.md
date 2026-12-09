@@ -57,6 +57,19 @@ list). `remote` takes the token from `--token`, then `HAVERSACK_TOKEN`, then the
 The two variables are separate on purpose: no server reads `HAVERSACK_TOKEN`, so a token
 exported for the client never becomes a server's - nor changes a Modal deployment's auth.
 
+A server can listen on a Unix socket instead of a port, with the same API:
+
+```bash
+haversack serve --uds /tmp/me/hv.sock                # /tmp/me: a directory only you can enter
+haversack remote --server unix:/tmp/me/hv.sock submit scan.nii.gz --task ts.v2:total_fast -o labels.seg.nrrd
+```
+
+The socket is readable and writable by your user only, and the token is still required: a
+generated one is left in a file keyed by the socket's path, which `remote` reads as it does
+a loopback port's. A live server's socket is never taken over; a socket a dead server left
+is replaced. Not every system honors permissions on a socket file, so put it in a directory
+only you can enter.
+
 ## Reads and computes
 
 Three rules decide every request, and they are the same on the local server and on Modal.
@@ -137,7 +150,10 @@ artifact routes, `/v1/jobs/{id}/meta.json` and the rest - are this job's own: th
 job's bytes while it keeps them, and say what changed when it does not.
 
 `GET /v1/jobs/{id}/events` is Server-Sent Events: each event is the same status snapshot,
-so a dropped stream needs no replay - resubscribe, or poll the status URL. `GET
+so a dropped stream needs no replay - resubscribe, or poll the status URL. `haversack segment
+--events` writes a local run in the same records and framing to stdout (no `id`, `key` or server
+`links`; its output is `links.result` as a `file://` URI), so `haversack.jobstatus.read` reads
+either. `GET
 /v1/jobs/{id}/result` returns the labels as `.seg.nrrd` (names, colors, extents, and the
 full provenance in the header); `?format=nii.gz` (or `nii`, uncompressed) converts on the way
 out and is the lossy option, `?format=seg.nrrd` says the default, and any other value is a 422

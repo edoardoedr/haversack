@@ -384,7 +384,20 @@ def _command_line() -> click.Group:
                                'checked against an outside implementation; '
                                'dentalsegmentator:base, totalvibe:vibe_sagittal and '
                                'totalvibe:pancreas need it')),
+            click.Option(['--folds'],
+                         help=('nnU-Net folds to ensemble: "all" (every fold on disk) or a '
+                               'comma list such as 0,1,2. Default: the ensemble the task\'s '
+                               'catalog states (lnq:*), else fold 0 (or fold_all where that is '
+                               'all a model folder holds). "all" is for the command line and '
+                               'the Python API; a server job names its folds')),
             click.Option(['--quiet'], is_flag=True, help='no progress or timings on stderr'),
+            click.Option(['--events'], is_flag=True,
+                         help=('write the run to stdout as job-status events, the records and '
+                               'framing GET /v1/jobs/{id}/events streams (server-sent events): '
+                               'running with its progress, then done with its result, failed, or '
+                               'cancelled (Ctrl-C or SIGTERM) - one format whether a program runs '
+                               'this command or a server; read them with haversack.jobstatus.read. '
+                               'Everything else goes to stderr')),
         ])
     root.add_command(segment)
 
@@ -712,11 +725,16 @@ def _command_line() -> click.Group:
         epilog=_verbatim("""examples:
   haversack serve                                                   (a token is generated for you)
   HAVERSACK_SERVER=http://127.0.0.1:8790 haversack remote submit scan.nii.gz --task ts.v2:total_fast
-  haversack serve --host 0.0.0.0 --token secret                      (other machines pass --token secret)"""),
+  haversack serve --host 0.0.0.0 --token secret                      (other machines pass --token secret)
+  haversack serve --uds /tmp/me/hv.sock                              (no port; then: haversack remote --server unix:/tmp/me/hv.sock ...)"""),
         params=[
             click.Option(['--host'], default='127.0.0.1',
                          help='interface to listen on (0.0.0.0 for the whole network)'),
             click.Option(['--port'], type=int, default=8790, help='port to listen on'),
+            click.Option(['--uds'], metavar='PATH',
+                         help=('listen on a Unix socket at PATH instead of a port (the same '
+                               'API; the socket is this user\'s only, and the token is still '
+                               'required); clients pass --server unix:PATH')),
             click.Option(['--device'], default='auto', help='cuda, mps, cpu, or auto'),
             click.Option(['--dtype'], type=click.Choice(['fp16', 'bf16', 'fp32']), default='fp16',
                          help='network precision on the nnU-Net path'),
@@ -848,7 +866,8 @@ def _command_line() -> click.Group:
               'download the labels. The server is --server or HAVERSACK_SERVER.'),
         params=[
             click.Option(['--server'],
-                         help='server URL, e.g. http://gpu-box:8790 (or set HAVERSACK_SERVER)'),
+                         help=('server URL, e.g. http://gpu-box:8790, or unix:PATH for a server on a Unix '
+                               'socket (or set HAVERSACK_SERVER)')),
             click.Option(['--token'],
                          help=('bearer token (or HAVERSACK_TOKEN); a server on this machine '
                                'that generated its own token needs neither - the client reads '
@@ -1336,15 +1355,13 @@ def _cmd_remote(args) -> int:
     if not server:
         print("no server: pass --server or set HAVERSACK_SERVER", file=sys.stderr)
         return 2
-    from .cache_admin import local_token_for, serve_token_path
-    from urllib.parse import urlsplit
+    from .cache_admin import local_token_file, local_token_for
     token, token_source = args.token, "--token"
     if not token and os.environ.get("HAVERSACK_TOKEN"):
         token, token_source = os.environ["HAVERSACK_TOKEN"], "HAVERSACK_TOKEN"
     if not token:
         token = local_token_for(server)
-        port = urlsplit(server if "://" in server else f"http://{server}").port or 80
-        token_source = f"the local server's file {serve_token_path(port)}"
+        token_source = f"the local server's file {local_token_file(server)}"
     c = RemoteClient(server, token=token, token_source=token_source if token else None)
     if args.rcmd == "tasks":
         for t in c.tasks():
@@ -2036,15 +2053,204 @@ def _cmd_cache_move(args) -> int:
     return 1 if got["failed"] else 0
 
 
+class _Terminated(BaseException):
+    """A SIGTERM under ``segment --events``: how a driver (``QProcess::terminate``,
+    ``Popen.terminate``) cancels. Raised from the handler so the run unwinds like a Ctrl-C, says
+    ``cancelled``, and then dies by SIGTERM as it would have (the 2026-10-25 review: a terminated
+    run left its stream on ``running``, with no terminal record)."""
+
+
+class _Events:
+    """``segment --events``: the run as job-status records on stdout, built and framed by
+    :mod:`haversack.jobstatus` - the server's record and the server's framing, so one parser reads
+    both (2026-10-25).
+
+    Stdout carries nothing else: for the run, ``sys.stdout`` IS stderr (``_cmd_segment``), so an
+    engine's or a library's ``print`` lands with the human lines, and the records go to the
+    stream that was stdout when the run began. A reader that closes that stream early stops the
+    records, not the run: one note on stderr, and the output is still written."""
+
+    def __init__(self, task, model_root=None, out=None):
+        self.task, self.version = self._canonical(task, model_root)
+        self.out = out if out is not None else sys.stdout
+        self.broken = False
+        self.base: dict = {}                    # the input being run: created, identity, ...
+        self.last_progress: dict | None = None
+
+    @staticmethod
+    def _canonical(task, model_root):
+        """``(task, version)`` as the server's record names them: the catalog's canonical name,
+        and the pin apart (``serve.run_name``'s inverse). A model folder is named by its
+        absolute path, so the name does not depend on where the command ran; an unknown name
+        is left as given (the run refuses it, by name)."""
+        from pathlib import Path
+        from .tasks import split_run_name
+        if Path(str(task)).exists():
+            return str(Path(str(task)).resolve()), None
+        name, version = split_run_name(str(task))
+        try:
+            from .ecosystems import EcosystemCatalog
+            return EcosystemCatalog(root=model_root).resolve(name)[2], version
+        except Exception:                        # noqa: BLE001 - a label, not a check
+            return str(task), None
+
+    @staticmethod
+    def identity(spec) -> str:
+        """The input's identity as a server gives it: a hosted source's identifier, or the
+        content digest of a local file or folder, by the rule every door uses
+        (``sources.content_digest``)."""
+        from .sources import content_digest, parse_input
+        if parse_input(spec) is not None:
+            return str(spec)
+        return content_digest(spec)
+
+    def emit(self, state, **fields) -> None:
+        import os
+        from .jobstatus import record, sse
+        if self.broken:
+            return
+        rec = record(self.task, state, **{"version": self.version, **self.base, **fields})
+        try:
+            self.out.write(sse(rec))
+            self.out.flush()
+        except BrokenPipeError:
+            self.broken = True
+            print("haversack: the reader of --events closed its end; the run goes on without "
+                  "records", file=sys.stderr, flush=True)
+            try:                                 # what is still buffered must not fail at exit
+                os.dup2(os.open(os.devnull, os.O_WRONLY), self.out.fileno())
+            except (OSError, ValueError, AttributeError):
+                pass
+
+    def start(self, spec, *, kind=None) -> None:
+        import time
+        now = time.time()
+        try:
+            ident = [self.identity(spec)]
+        except OSError:                          # a missing input: the run says so, by name
+            ident = None
+        self.base = {"created": now, "started": now, "input_identity": ident, "kind": kind}
+        self.last_progress = None
+
+    def progress(self, m) -> None:
+        from .jobstatus import progress_record
+        self.last_progress = progress_record(m)
+        self.emit("running", progress=self.last_progress)
+
+    def done(self, result, where) -> None:
+        import time
+        from pathlib import Path
+        # as the server leaves a done job's progress: the last snapshot, marked done at 1.0
+        prog = {**(self.last_progress or {}), "stage": "done", "detail": "", "fraction": 1.0}
+        self.emit("done", progress=prog, finished=time.time(), result=result,
+                  links={"result": Path(where).resolve().as_uri()})
+
+    def failed(self, e) -> None:
+        """The run ended without a result. As the server records it: ``cancelled`` with no error
+        for an interrupt, else ``failed`` with ``<type>: <message>``, keeping the last progress
+        (where it stopped)."""
+        import time
+        cancelled = isinstance(e, (KeyboardInterrupt, _Terminated))
+        self.emit("cancelled" if cancelled else "failed", progress=self.last_progress,
+                  finished=time.time(), error=None if cancelled else f"{type(e).__name__}: {e}")
+
+
+def _parse_folds(text):
+    """``--folds``: None (the task's default), "all", or a tuple of fold numbers."""
+    from .errors import InputError
+    if text is None:
+        return None
+    t = str(text).strip().lower()
+    if t == "all":
+        return "all"
+    try:
+        folds = tuple(int(f) for f in t.split(",") if f.strip())
+    except ValueError:
+        folds = ()
+    if not folds or min(folds) < 0:
+        raise InputError(f"--folds {text!r}: give all, or fold numbers separated by commas")
+    return folds
+
+
 def _cmd_segment(args) -> int:
     """`haversack segment`."""
+    if not getattr(args, "events", False):
+        return _segment(args, None)
+    import contextlib
+    import os
+    import signal
+    import threading
+    events = _Events(args.task, args.model_root)
+
+    def _terminate(signum, frame):
+        raise _Terminated()
+
+    old_term = None
+    if threading.current_thread() is threading.main_thread():
+        old_term = signal.signal(signal.SIGTERM, _terminate)
+    # The records' stream holds only records. Where stdout and stderr are real descriptors, fd 1
+    # itself becomes stderr for the run and the records keep a private copy of the old fd 1, so a
+    # C library's or a child process's write lands on stderr too - nothing can fall INSIDE a
+    # record, where an SSE reader would take it as part of the event. Elsewhere (a caller's
+    # StringIO, pytest's capsys) only Python's sys.stdout is redirected.
+    moved = _records_off_fd1(events)
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            return _segment(args, events)
+    except BaseException as e:
+        if not getattr(e, "_haversack_event_sent", False):   # a refusal before any input ran
+            events.failed(e)
+        if isinstance(e, _Terminated):
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)  # and die of it, as a terminated
+            os.kill(os.getpid(), signal.SIGTERM)          # process is expected to
+        raise
+    finally:
+        if moved is not None:
+            moved()
+        if old_term is not None:
+            signal.signal(signal.SIGTERM, old_term)
+
+
+def _records_off_fd1(events):
+    """Point ``events`` at a private duplicate of fd 1 and fd 1 at stderr; return the undo, or
+    None where stdout or stderr is not a real descriptor."""
+    import io as _io
+    import os
+    try:
+        fd, err_fd = sys.stdout.fileno(), sys.stderr.fileno()
+    except (AttributeError, OSError, ValueError, _io.UnsupportedOperation):
+        return None
+    sys.stdout.flush()
+    kept = os.dup(fd)
+    events.out = os.fdopen(os.dup(kept), "w", encoding="utf-8", closefd=True)
+    os.dup2(err_fd, fd)
+
+    def undo():
+        try:
+            events.out.flush()
+        except OSError:
+            pass
+        try:
+            events.out.close()
+        except OSError:
+            pass
+        os.dup2(kept, fd)
+        os.close(kept)
+    return undo
+
+
+def _segment(args, events) -> int:
     import json as _json
     from pathlib import Path
     from . import io
     from .errors import InputError
     from .engines import registry
     from .sources import materialize, parse_input, source_stem
-    progress = None if args.quiet else (lambda m: print(f"  {m}", file=sys.stderr, flush=True))
+    if events is not None:
+        progress = events.progress
+    else:
+        progress = None if args.quiet else (lambda m: print(f"  {m}", file=sys.stderr, flush=True))
+    folds = _parse_folds(getattr(args, "folds", None))
     inputs = args.input
     batch = len(inputs) > 1 or args.format is not None
     # The cheap mistakes first - before the inference stack is demanded (a lean
@@ -2083,7 +2289,10 @@ def _cmd_segment(args) -> int:
         # filesystem compares names, not by `==`: on APFS or FAT `Scan` and `scan` are one file.
         from .content import _fs_equivalent
         outdir = Path(args.output or ".")
-        task_tag = str(args.task).replace(":", "-")
+        # a model folder's path would put directories into every name (and make two inputs'
+        # names one), so it is named by its last component (the 2026-10-25 review)
+        task_tag = (Path(str(args.task)).name if Path(str(args.task)).exists()
+                    else str(args.task)).replace(":", "-")
         ext = io.format_extension(args.format)
         outs = [outdir / f"{source_stem(spec)}_{task_tag}{ext}" for spec in inputs]
         first = {}
@@ -2096,6 +2305,9 @@ def _cmd_segment(args) -> int:
     bs = args.batch_size if args.batch_size == "auto" else int(args.batch_size)
     _need_inference_stack(args.task)
     engine_task = registry.engine_for_task(args.task).name != registry.NNUNETV2
+    if folds is not None and engine_task:
+        raise InputError("--folds applies to nnU-Net tasks; this task's engine chooses its own models")
+    fold_kw = {} if folds is None else {"folds": folds}
 
     def resolve(spec):
         if parse_input(spec) is not None:
@@ -2110,12 +2322,23 @@ def _cmd_segment(args) -> int:
         return spec
 
     def run_one(spec):
+        if events is not None:
+            events.start(spec)
         r = _run_one(spec)
         from .sources import input_record
         prov = getattr(r, "provenance", None)      # in place: Segmentation is frozen
         if isinstance(prov, dict):
             prov["inputs"] = [input_record(spec)]
         return r
+
+    def failed(e):
+        """A run that ended without a result, said once as a record when --events is on."""
+        if events is not None and not getattr(e, "_haversack_event_sent", False):
+            events.failed(e)
+            try:
+                e._haversack_event_sent = True
+            except AttributeError:                    # an exception that takes no attributes
+                pass
 
     def _run_one(spec):
         img = resolve(spec)
@@ -2130,9 +2353,12 @@ def _cmd_segment(args) -> int:
                        accumulate=args.accumulate, batch_size=bs,
                        envelope_mm=args.envelope,
                        remove_small_blobs=args.remove_small_blobs or False,
-                       allow_transpose=args.allow_transpose, progress=progress)
+                       allow_transpose=args.allow_transpose, progress=progress, **fold_kw)
 
     def report(r, where):
+        if events is not None:
+            from .jobstatus import result_payload
+            events.done(result_payload(r, where), where)
         if args.quiet:
             return
         for k, v in r.timings.items():
@@ -2151,22 +2377,34 @@ def _cmd_segment(args) -> int:
                 raise InputError("a ranked store output is available for nnU-Net tasks and "
                                  "FastSurfer only: this task's engine returns labels, not the "
                                  "distribution a store holds")
+            if events is not None:
+                events.start(inputs[0], kind="rankfield")   # as a server's rankfield job says
             img = resolve(inputs[0])
             r, out = segment_to_store(
                 img, args.task, args.output, case=source_stem(inputs[0]),
                 source=input_source(inputs[0]),          # the spec as given, not the cache path
                 weights=args.model_root, device=args.device, dtype=args.dtype,
                 grid=args.spacing if args.spacing else "input", interp=args.interp,
-                accumulate=args.accumulate, batch_size=bs,
+                accumulate=args.accumulate, batch_size=bs, quiet=args.quiet,
                 envelope_mm=args.envelope, progress=progress)
+            if events is not None:
+                from .jobstatus import ranked_payload
+                from .sources import input_record
+                if isinstance(getattr(r, "provenance", None), dict):
+                    r.provenance["inputs"] = [input_record(inputs[0])]   # as run_one's results
+                events.done(ranked_payload(r, out), out)
             if not args.quiet:
                 for k, v in r.timings.items():
                     print(f"  {v:7.2f} s  {k}", file=sys.stderr)
                 print(f"wrote {out}: ranked store on the model grid, "
                       f"{len(r.present())}/{len(r.schema.names)} structures present", file=sys.stderr)
         else:
-            r = run_one(inputs[0])
-            r.save(args.output)
+            try:
+                r = run_one(inputs[0])
+                r.save(args.output)
+            except BaseException as e:
+                failed(e)
+                raise
             report(r, args.output)
     else:
         outdir.mkdir(parents=True, exist_ok=True)     # outdir and outs: named, and checked, above
@@ -2179,6 +2417,7 @@ def _cmd_segment(args) -> int:
                 r.save(out)
                 report(r, out)
             except Exception as e:                    # one bad input must not sink the batch
+                failed(e)
                 failures += 1
                 print(f"  FAILED {spec}: {e}", file=sys.stderr)
         if failures:
