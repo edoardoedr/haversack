@@ -1,7 +1,7 @@
 # Lung lobes, trachea and lung vessels for every patient in input_dir.
 #   python batch_segment.py configs/HD_dataset.toml
 
-input_dir = "/home/jovyan/Dataset_Lungs/HD_dataset/raw"   # i 13 pazienti segmentati (gli esclusi sono in _archive/raw_excluded)
+input_dir = "/home/jovyan/Dataset_Lungs/HD_dataset/raw"   # tutte le TC; i pazienti del dataset sono in patients.csv. overwrite=false salta quelli già fatti
 output_dir = "/home/jovyan/Dataset_Lungs/HD_dataset/segmentations_haversack_HD"   # cartella NUOVA: mai segmentations_total_segmentator_HD (maschere a mano)
 
 device = "cuda"            # auto, mps, cuda, cpu
