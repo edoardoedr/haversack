@@ -1,7 +1,7 @@
 # Lung lobes, trachea and lung vessels for every patient in input_dir.
 #   python batch_segment.py configs/CZ_dataset.toml
 
-input_dir = "/home/jovyan/Dataset_Lungs/CZ_dataset/raw_usable"   # DA VERIFICARE: un .nii.gz per paziente, nome file = patient_N
+input_dir = "/home/jovyan/Dataset_Lungs/CZ_dataset/raw"   # i 6 pazienti del dataset (gli esclusi sono in _archive/raw_excluded)
 output_dir = "/home/jovyan/Dataset_Lungs/CZ_dataset/segmentations_haversack_CZ"   # cartella NUOVA: mai segmentations_total_segmentator_CZ (maschere a mano)
 
 device = "cuda"            # auto, mps, cuda, cpu
